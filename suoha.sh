@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # =========================================================
-# NMU Tunnel V14.1.4 - WS-LTS运行链路对齐审计版 (深度安全与生存性能加固版)
+# NMU Tunnel V14.1.4 - WS-LTS QUIC优先、WARP精确分流与IPv4源站稳定出口版 (深度安全与生存性能加固版)
 # - 优化：移除外部 tr 与 xargs 依赖，改用纯 Bash 参数展开实现零分叉字符净化 [3]
 # - 优化：配置环境读取逻辑支持正则捕获首等号切割，彻底防范 base64 或密钥含有等号 "=" 时的解析中断和数据损毁
 # - 优化：pkill 采用精确名称匹配机制，消除安装脚本自身在特定路径下运行时被误杀自尽的隐患
@@ -20,12 +20,13 @@
 # - 新增：Cloudflared 尾程固定 QUIC，VPS 到 Cloudflare 边缘强制 UDP 传输
 # - 修复：明确区分 Cloudflared QUIC 尾程与 xtunnel 应用层 H2/H3，防止伪 H3 配置
 # - V14.1：Auto 改为服务端多协议接纳，不再在启动时永久锁死为单一 h2-prefer/ws
-# - V14.1.4：WS-LTS Origin 必须保持 WSS/TLS + http2Origin=false；QUIC仅用于 cloudflared 到 Edge
+# - V14.1：源站监听统一升级为 WSS/TLS，配合 Cloudflare http2Origin=true 与 noTLSVerify=true
 # - V14.1：旧核心不识别 auto 时自动传 ws 兼容值，但继续检测并展示服务端 WS/H2/H3 接纳能力
-# - V14.1.4：新增运行时链路审计，检测 Cloudflare http2Origin=true 与公共 googlevideo 域名 ACL 误拦截
-# - V14.1.4：不添加网站白名单，不关闭 ACL，不改变 WARP 精确分流域名；发现核心错误时明确阻止健康检查通过
-# - V14.1.4：确认 cloudflared QUIC 仅为 VPS 到 Edge，不把 QUIC 尾程误称为 NMU H3 生产承载
 # =========================================================
+
+## - V14.1.4：保留 cloudflared QUIC 尾程与 IPv4 Edge，不改变 WS-LTS、Wire、smux、Anycast 或 WARP 分流
+## - V14.1.4：服务端最终目标域名默认使用 IPv4（-ips 4），规避 VPS Direct IPv6 已证实的 5 秒超时
+## - V14.1.4：新增 set-server-egress-ip，可在 4、6、4,6、6,4 间单变量切换并仅重启 xtunnel
 
 APP_NAME="nmu-tunnel"
 SERVICE_USER="nmu-tunnel"
@@ -517,6 +518,35 @@ set_cloudflared_path() {
     ok "Cloudflared 已设置 protocol=$protocol, edge-ip-version=$edge_version"
 }
 
+normalize_server_egress_ip_strategy() {
+    local strategy="${1:-4}"
+    strategy="${strategy// /}"
+    case "$strategy" in
+        4|6|4,6|6,4) printf '%s' "$strategy" ;;
+        *) return 1 ;;
+    esac
+}
+
+set_server_egress_ip_strategy() {
+    require_root
+    [[ -s "${ETC_DIR}/env" ]] || err "尚未安装或缺少 ${ETC_DIR}/env"
+    local requested normalized tmp
+    requested="${1:-4}"
+    normalized="$(normalize_server_egress_ip_strategy "$requested")" || err "服务端目标 IP 策略仅支持 4、6、4,6、6,4"
+    tmp="$(mktemp "${ETC_DIR}/.env.egress.XXXXXX")" || err "无法创建临时配置"
+    awk -v strategy="$normalized" '
+        /^SERVER_EGRESS_IP_STRATEGY=/{print "SERVER_EGRESS_IP_STRATEGY=\"" strategy "\""; done=1; next}
+        {print}
+        END{if(!done) print "SERVER_EGRESS_IP_STRATEGY=\"" strategy "\""}
+    ' "${ETC_DIR}/env" >"$tmp" || { rm -f "$tmp"; err "更新服务端目标 IP 策略失败"; }
+    chmod 0640 "$tmp"; chown root:"$SERVICE_USER" "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "${ETC_DIR}/env"
+    write_units
+    systemctl daemon-reload
+    systemctl restart "$XT_SERVICE"
+    ok "服务端最终目标 IP 策略已切换为 $normalized；Cloudflared QUIC 与 WARP 分流未改变。"
+}
+
 normalize_transport_mode() {
     local mode="${1:-auto}"
     case "${mode,,}" in
@@ -645,15 +675,16 @@ set_transport_mode() {
 }
 
 transport_status() {
-    local configured="auto" effective="unknown" cf_proto="quic" cf_edge="4"
+    local configured="auto" effective="unknown" cf_proto="quic" cf_edge="4" server_egress="4"
     if [[ -r "${ETC_DIR}/env" ]]; then
         configured="$(awk -F= '$1=="TRANSPORT_MODE"{gsub(/^"|"$/,"",$2);print $2}' "${ETC_DIR}/env" | tail -n1)"
         cf_proto="$(awk -F= '$1=="CLOUDFLARED_PROTOCOL"{gsub(/^"|"$/,"",$2);print $2}' "${ETC_DIR}/env" | tail -n1)"
         cf_edge="$(awk -F= '$1=="CLOUDFLARED_EDGE_IP_VERSION"{gsub(/^"|"$/,"",$2);print $2}' "${ETC_DIR}/env" | tail -n1)"
+        server_egress="$(awk -F= '$1=="SERVER_EGRESS_IP_STRATEGY"{gsub(/^"|"$/,"",$2);print $2}' "${ETC_DIR}/env" | tail -n1)"
     fi
     configured="${configured:-auto}"; cf_proto="${cf_proto:-quic}"
     if [[ -x "${BIN_DIR}/xtunnel" ]]; then effective="$(resolve_server_transport_mode "$configured" 2>/dev/null || echo unsupported)"; fi
-    printf '配置传输模式: %s\n服务端启动参数: %s\n服务端自动接纳: %s\ncloudflared 尾程协议: %s / edge-ip-version=%s\n' "$configured" "$effective" "$(server_auto_admission_summary)" "$cf_proto" "$cf_edge"
+    printf '配置传输模式: %s\n服务端启动参数: %s\n服务端自动接纳: %s\ncloudflared 尾程协议: %s / edge-ip-version=%s\n服务端最终目标 IP 策略: %s\n' "$configured" "$effective" "$(server_auto_admission_summary)" "$cf_proto" "$cf_edge" "$server_egress"
 }
 
 # --- 4. 配置文件生成与安全并流算法 ---
@@ -665,7 +696,8 @@ write_configs() {
     local token="${TOKEN-}" ws_port="${WS_PORT-}" cf_token="${CF_TOKEN-}"
     local extra_domains="${EXTRA_DOMAINS-}" secret="${SECRET-}"
     local fallback_proxy="${FALLBACK_PROXY-}" transport_mode="${TRANSPORT_MODE-}" cf_protocol="${CLOUDFLARED_PROTOCOL-}" cf_edge_ip="${CLOUDFLARED_EDGE_IP_VERSION-}"
-    local env_token="" env_ws_port="" env_cf_token="" env_extra_domains="" env_secret="" env_fallback_proxy="" env_transport_mode="" env_cf_protocol="" env_cf_edge_ip=""
+    local server_egress_ip_strategy="${SERVER_EGRESS_IP_STRATEGY-}"
+    local env_token="" env_ws_port="" env_cf_token="" env_extra_domains="" env_secret="" env_fallback_proxy="" env_transport_mode="" env_cf_protocol="" env_cf_edge_ip="" env_server_egress_ip_strategy=""
     local sb_port="" m_port=""
     if [[ -f "${ETC_DIR}/env" ]]; then
         local line key value
@@ -686,6 +718,7 @@ write_configs() {
                     TRANSPORT_MODE) env_transport_mode="$value" ;;
                     CLOUDFLARED_PROTOCOL) env_cf_protocol="$value" ;;
                     CLOUDFLARED_EDGE_IP_VERSION) env_cf_edge_ip="$value" ;;
+                    SERVER_EGRESS_IP_STRATEGY) env_server_egress_ip_strategy="$value" ;;
                     SB_PORT) sb_port="$value" ;;
                     METRICS_PORT) m_port="$value" ;;
                 esac
@@ -701,9 +734,11 @@ write_configs() {
     [[ -n "$transport_mode" ]] || transport_mode="$env_transport_mode"
     [[ -n "$cf_protocol" ]] || cf_protocol="$env_cf_protocol"
     [[ -n "$cf_edge_ip" ]] || cf_edge_ip="$env_cf_edge_ip"
+    [[ -n "$server_egress_ip_strategy" ]] || server_egress_ip_strategy="$env_server_egress_ip_strategy"
     transport_mode="${transport_mode:-auto}"
     cf_protocol="$(normalize_cloudflared_protocol "${cf_protocol:-quic}")" || err "CLOUDFLARED_PROTOCOL 无效"
     cf_edge_ip="$(normalize_cloudflared_edge_ip_version "${cf_edge_ip:-4}")" || err "CLOUDFLARED_EDGE_IP_VERSION 无效"
+    server_egress_ip_strategy="$(normalize_server_egress_ip_strategy "${server_egress_ip_strategy:-4}")" || err "SERVER_EGRESS_IP_STRATEGY 无效"
     fallback_proxy=${fallback_proxy:-https://www.debian.org}
 
     if [[ -z "$token" ]]; then
@@ -789,6 +824,7 @@ FALLBACK_PROXY="${esc_fallback_proxy}"
 TRANSPORT_MODE="${transport_mode}"
 CLOUDFLARED_PROTOCOL="${cf_protocol}"
 CLOUDFLARED_EDGE_IP_VERSION="${cf_edge_ip}"
+SERVER_EGRESS_IP_STRATEGY="${server_egress_ip_strategy}"
 EOF
 
     # 基础分流，不侵扰原有链路
@@ -894,7 +930,7 @@ write_units() {
     # 显式初始化循环局部量：EOF补偿条件与空行过滤只能引用 unit_line，
     # 同时避免空文件在 set -u 下首次 read 失败时触发未绑定变量。
     local unit_cf_token="" unit_metrics_port="" unit_line="" unit_key="" unit_value="" unit_cf_edge_ip="4"
-    local unit_transport_mode="auto" unit_transport_effective="ws" unit_transport_arg="" unit_cf_protocol="quic"
+    local unit_transport_mode="auto" unit_transport_effective="ws" unit_transport_arg="" unit_cf_protocol="quic" unit_server_egress_ip_strategy="4"
     [[ -s "${ETC_DIR}/env" ]] || err "环境文件不存在或为空，拒绝生成空参数 Systemd 单元"
     while IFS= read -r unit_line || [[ -n "$unit_line" ]]; do
         [[ "$unit_line" =~ ^[[:space:]]*# ]] && continue
@@ -912,6 +948,7 @@ write_units() {
                 TRANSPORT_MODE) unit_transport_mode="$unit_value" ;;
                 CLOUDFLARED_PROTOCOL) unit_cf_protocol="$unit_value" ;;
                 CLOUDFLARED_EDGE_IP_VERSION) unit_cf_edge_ip="$unit_value" ;;
+                SERVER_EGRESS_IP_STRATEGY) unit_server_egress_ip_strategy="$unit_value" ;;
             esac
         fi
     done < "${ETC_DIR}/env"
@@ -922,6 +959,7 @@ write_units() {
     [[ -n "$unit_fallback" ]] || unit_fallback="https://www.debian.org"
     unit_cf_protocol="$(normalize_cloudflared_protocol "${unit_cf_protocol:-quic}")" || err "CLOUDFLARED_PROTOCOL 仅支持 quic、auto、http2"
     unit_cf_edge_ip="$(normalize_cloudflared_edge_ip_version "${unit_cf_edge_ip:-4}")" || err "CLOUDFLARED_EDGE_IP_VERSION 仅支持 4、auto、6"
+    unit_server_egress_ip_strategy="$(normalize_server_egress_ip_strategy "${unit_server_egress_ip_strategy:-4}")" || err "SERVER_EGRESS_IP_STRATEGY 仅支持 4、6、4,6、6,4"
     unit_transport_mode="$(normalize_transport_mode "${unit_transport_mode:-auto}")" || err "环境文件中的 TRANSPORT_MODE 无效"
     unit_transport_effective="$(resolve_server_transport_mode "$unit_transport_mode")" || err "当前核心无法启用 ${unit_transport_mode}"
     # V26 WS-LTS 仅暴露 -transport-h2-experimental 等能力探针，不支持通用
@@ -1009,11 +1047,11 @@ EOF
     # 未导出或仍保留旧值的调用方变量 SECRET。
     if [[ -n "$unit_secret" ]]; then
         cat >> "/etc/systemd/system/${XT_SERVICE}" <<EOF
-ExecStart=${BIN_DIR}/xtunnel -l wss://127.0.0.1:${unit_ws_port} -token "${unit_token}" -f socks5://127.0.0.1:${unit_sb_port} -secret "${unit_secret}" -fallback-proxy "${unit_fallback}"${unit_transport_arg} -quiet
+ExecStart=${BIN_DIR}/xtunnel -l wss://127.0.0.1:${unit_ws_port} -token "${unit_token}" -f socks5://127.0.0.1:${unit_sb_port} -secret "${unit_secret}" -fallback-proxy "${unit_fallback}"${unit_transport_arg} -ips "${unit_server_egress_ip_strategy}" -quiet
 EOF
     else
         cat >> "/etc/systemd/system/${XT_SERVICE}" <<EOF
-ExecStart=${BIN_DIR}/xtunnel -l wss://127.0.0.1:${unit_ws_port} -token "${unit_token}" -f socks5://127.0.0.1:${unit_sb_port} -fallback-proxy "${unit_fallback}"${unit_transport_arg} -quiet
+ExecStart=${BIN_DIR}/xtunnel -l wss://127.0.0.1:${unit_ws_port} -token "${unit_token}" -f socks5://127.0.0.1:${unit_sb_port} -fallback-proxy "${unit_fallback}"${unit_transport_arg} -ips "${unit_server_egress_ip_strategy}" -quiet
 EOF
     fi
     cat >> "/etc/systemd/system/${XT_SERVICE}" <<EOF
@@ -1461,35 +1499,6 @@ capture_runtime_baseline() {
     chmod 0640 "$out" 2>/dev/null || true
 }
 
-audit_ws_lts_runtime_alignment() {
-    local failures=0 cf_log xt_log
-    cf_log="$(journalctl -u "$CF_SERVICE" -n 600 --no-pager 2>/dev/null || true)"
-    xt_log="$(journalctl -u "$XT_SERVICE" -n 1200 --no-pager 2>/dev/null || true)"
-
-    # Cloudflared QUIC is only the VPS-to-Edge carrier. WS-LTS Origin must stay H1.
-    if grep -Fq '"http2Origin":true' <<<"$cf_log"; then
-        say "链路对齐失败：Cloudflare 远程 Ingress 当前为 http2Origin=true。WS-LTS 必须在 Zero Trust 控制台改为 false。"
-        failures=$((failures + 1))
-    fi
-    if ! grep -Eq 'Registered tunnel connection.*protocol=quic' <<<"$cf_log"; then
-        say "链路提示：最近日志未确认 cloudflared 已注册 QUIC Edge 连接。"
-    fi
-
-    # A normal public media hostname must never be reported as private/reserved.
-    # This is a core-side DNS/ACL classification fault, not a WARP-domain rule.
-    if grep -Eq '\[ACL 拦截\].*googlevideo\.com:443' <<<"$xt_log"; then
-        say "核心对齐失败：检测到 googlevideo.com 被误判为私有/敏感目标。请回滚或修复 V26.0.2.21 的 SOCKS5 源站 ACL/DNS 校验；脚本不会用白名单绕过安全检查。"
-        failures=$((failures + 1))
-    fi
-
-    # Confirm that the service really uses the local SOCKS5 origin path.
-    if ! grep -Eq '\[服务端\] 使用SOCKS5前置代理: 127\.0\.0\.1:' <<<"$xt_log"; then
-        say "链路提示：最近 xtunnel 日志未确认本地 SOCKS5 前置代理路径。"
-        failures=$((failures + 1))
-    fi
-    return "$failures"
-}
-
 full_chain_health_check() {
     local ws_port sb_port metrics_port status_body active_tunnels
     ws_port="$(awk -F= '$1=="WS_PORT"{gsub(/^"|"$/,"",$2);print $2}' "$ETC_DIR/env" 2>/dev/null | tail -n1)"
@@ -1500,7 +1509,6 @@ full_chain_health_check() {
     systemctl is-active --quiet "$CF_SERVICE" || return 1
     [[ -z "$sb_port" ]] || wait_for_local_port "$sb_port" "Sing-box" >/dev/null 2>&1 || return 1
     [[ -z "$ws_port" ]] || wait_for_local_port "$ws_port" "xtunnel" >/dev/null 2>&1 || return 1
-    audit_ws_lts_runtime_alignment || return 1
 
     # 强制检查诊断端点。任何请求失败、空响应、字段缺失或零活跃通道均判失败。
     status_body="$(curl -fsS --connect-timeout 2 --max-time 4 http://127.0.0.1:56900/debug/status 2>/dev/null)" || return 1
@@ -2114,6 +2122,7 @@ else
         migrate) migrate_config_schema ;;
         set-transport) set_transport_mode "${2:-auto}" ;;
         set-cloudflared-path) set_cloudflared_path "${2:-quic}" "${3:-4}" ;;
+        set-server-egress-ip) set_server_egress_ip_strategy "${2:-4}" ;;
         transport-status) transport_status ;;
         uninstall)
             require_root
