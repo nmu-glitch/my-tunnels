@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # =========================================================
-# NMU Tunnel V14.1.1 - 极盾 E2E 全局快捷导航版 (深度安全与生存性能加固版)
+# NMU Tunnel V14.1.3 - WS-LTS QUIC优先与WARP精确分流版 (深度安全与生存性能加固版)
 # - 优化：移除外部 tr 与 xargs 依赖，改用纯 Bash 参数展开实现零分叉字符净化 [3]
 # - 优化：配置环境读取逻辑支持正则捕获首等号切割，彻底防范 base64 或密钥含有等号 "=" 时的解析中断和数据损毁
 # - 优化：pkill 采用精确名称匹配机制，消除安装脚本自身在特定路径下运行时被误杀自尽的隐患
@@ -41,9 +41,9 @@ METRICS_DIR="${LIB_DIR}/metrics"
 CREDENTIALS_DIR="${ETC_DIR}/credentials"
 CONFIG_SCHEMA="4"
 UNIT_SCHEMA="4"
-SCRIPT_VERSION="14.1.1"
+SCRIPT_VERSION="14.1.3"
 
-say() { echo -e "\033[0;34m[NMU-V14.1.1]\033[0m $*"; }
+say() { echo -e "\033[0;34m[NMU-V14.1.3]\033[0m $*"; }
 ok() { echo -e "\033[0;32m[OK]\033[0m $*"; }
 err() { echo -e "\033[0;31m[ERROR]\033[0m $*"; exit 1; }
 
@@ -470,6 +470,50 @@ optimize_network_for_quic() {
 # --- 3.1 传输模式与 QUIC 尾程策略 ---
 # 说明：CLOUDFLARED_PROTOCOL=quic 强制的是 VPS cloudflared 到 Cloudflare 边缘这一段使用 UDP/QUIC。
 # xtunnel 的 ws/h2 是 Cloudflare/客户端到本机源站的应用层承载，两者不是同一个开关。
+normalize_cloudflared_protocol() {
+    local protocol="${1:-quic}"
+    case "${protocol,,}" in
+        quic|udp) printf '%s' "quic" ;;
+        auto) printf '%s' "auto" ;;
+        http2|h2) printf '%s' "http2" ;;
+        *) return 1 ;;
+    esac
+}
+
+normalize_cloudflared_edge_ip_version() {
+    local version="${1:-4}"
+    case "${version,,}" in
+        4|ipv4) printf '%s' "4" ;;
+        6|ipv6) printf '%s' "6" ;;
+        auto|dual) printf '%s' "auto" ;;
+        *) return 1 ;;
+    esac
+}
+
+set_cloudflared_path() {
+    require_root
+    [[ -s "${ETC_DIR}/env" ]] || err "尚未安装或缺少 ${ETC_DIR}/env"
+    local protocol edge_version tmp
+    protocol="$(normalize_cloudflared_protocol "${1:-quic}")" || err "协议仅支持 quic、auto、http2"
+    edge_version="$(normalize_cloudflared_edge_ip_version "${2:-4}")" || err "Edge IP 版本仅支持 4、auto、6"
+    tmp="$(mktemp "${ETC_DIR}/.env.cf.XXXXXX")" || err "无法创建临时配置"
+    awk -v protocol="$protocol" -v edge="$edge_version" '
+        /^CLOUDFLARED_PROTOCOL=/{print "CLOUDFLARED_PROTOCOL=\"" protocol "\""; p=1; next}
+        /^CLOUDFLARED_EDGE_IP_VERSION=/{print "CLOUDFLARED_EDGE_IP_VERSION=\"" edge "\""; e=1; next}
+        {print}
+        END{
+            if(!p) print "CLOUDFLARED_PROTOCOL=\"" protocol "\""
+            if(!e) print "CLOUDFLARED_EDGE_IP_VERSION=\"" edge "\""
+        }
+    ' "${ETC_DIR}/env" >"$tmp" || { rm -f "$tmp"; err "更新 Cloudflared 路径失败"; }
+    chmod 0640 "$tmp"; chown root:"$SERVICE_USER" "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "${ETC_DIR}/env"
+    write_units
+    systemctl daemon-reload
+    systemctl restart "$CF_SERVICE"
+    ok "Cloudflared 已设置 protocol=$protocol, edge-ip-version=$edge_version"
+}
+
 normalize_transport_mode() {
     local mode="${1:-auto}"
     case "${mode,,}" in
@@ -598,14 +642,15 @@ set_transport_mode() {
 }
 
 transport_status() {
-    local configured="auto" effective="unknown" cf_proto="quic"
+    local configured="auto" effective="unknown" cf_proto="quic" cf_edge="4"
     if [[ -r "${ETC_DIR}/env" ]]; then
         configured="$(awk -F= '$1=="TRANSPORT_MODE"{gsub(/^"|"$/,"",$2);print $2}' "${ETC_DIR}/env" | tail -n1)"
         cf_proto="$(awk -F= '$1=="CLOUDFLARED_PROTOCOL"{gsub(/^"|"$/,"",$2);print $2}' "${ETC_DIR}/env" | tail -n1)"
+        cf_edge="$(awk -F= '$1=="CLOUDFLARED_EDGE_IP_VERSION"{gsub(/^"|"$/,"",$2);print $2}' "${ETC_DIR}/env" | tail -n1)"
     fi
     configured="${configured:-auto}"; cf_proto="${cf_proto:-quic}"
     if [[ -x "${BIN_DIR}/xtunnel" ]]; then effective="$(resolve_server_transport_mode "$configured" 2>/dev/null || echo unsupported)"; fi
-    printf '配置传输模式: %s\n服务端启动参数: %s\n服务端自动接纳: %s\ncloudflared 尾程协议: %s (UDP)\n' "$configured" "$effective" "$(server_auto_admission_summary)" "$cf_proto"
+    printf '配置传输模式: %s\n服务端启动参数: %s\n服务端自动接纳: %s\ncloudflared 尾程协议: %s / edge-ip-version=%s\n' "$configured" "$effective" "$(server_auto_admission_summary)" "$cf_proto" "$cf_edge"
 }
 
 # --- 4. 配置文件生成与安全并流算法 ---
@@ -616,8 +661,8 @@ write_configs() {
     # 自动化升级未传参数时继承现有值，防止 Token、Secret、端口和域名被空值覆盖。
     local token="${TOKEN-}" ws_port="${WS_PORT-}" cf_token="${CF_TOKEN-}"
     local extra_domains="${EXTRA_DOMAINS-}" secret="${SECRET-}"
-    local fallback_proxy="${FALLBACK_PROXY-}" transport_mode="${TRANSPORT_MODE-}"
-    local env_token="" env_ws_port="" env_cf_token="" env_extra_domains="" env_secret="" env_fallback_proxy="" env_transport_mode=""
+    local fallback_proxy="${FALLBACK_PROXY-}" transport_mode="${TRANSPORT_MODE-}" cf_protocol="${CLOUDFLARED_PROTOCOL-}" cf_edge_ip="${CLOUDFLARED_EDGE_IP_VERSION-}"
+    local env_token="" env_ws_port="" env_cf_token="" env_extra_domains="" env_secret="" env_fallback_proxy="" env_transport_mode="" env_cf_protocol="" env_cf_edge_ip=""
     local sb_port="" m_port=""
     if [[ -f "${ETC_DIR}/env" ]]; then
         local line key value
@@ -636,6 +681,8 @@ write_configs() {
                     SECRET) env_secret="$value" ;;
                     FALLBACK_PROXY) env_fallback_proxy="$value" ;;
                     TRANSPORT_MODE) env_transport_mode="$value" ;;
+                    CLOUDFLARED_PROTOCOL) env_cf_protocol="$value" ;;
+                    CLOUDFLARED_EDGE_IP_VERSION) env_cf_edge_ip="$value" ;;
                     SB_PORT) sb_port="$value" ;;
                     METRICS_PORT) m_port="$value" ;;
                 esac
@@ -649,7 +696,11 @@ write_configs() {
     [[ -n "$secret" ]] || secret="$env_secret"
     [[ -n "$fallback_proxy" ]] || fallback_proxy="$env_fallback_proxy"
     [[ -n "$transport_mode" ]] || transport_mode="$env_transport_mode"
+    [[ -n "$cf_protocol" ]] || cf_protocol="$env_cf_protocol"
+    [[ -n "$cf_edge_ip" ]] || cf_edge_ip="$env_cf_edge_ip"
     transport_mode="${transport_mode:-auto}"
+    cf_protocol="$(normalize_cloudflared_protocol "${cf_protocol:-quic}")" || err "CLOUDFLARED_PROTOCOL 无效"
+    cf_edge_ip="$(normalize_cloudflared_edge_ip_version "${cf_edge_ip:-4}")" || err "CLOUDFLARED_EDGE_IP_VERSION 无效"
     fallback_proxy=${fallback_proxy:-https://www.debian.org}
 
     if [[ -z "$token" ]]; then
@@ -733,11 +784,12 @@ EXTRA_DOMAINS="${esc_extra_domains}"
 SECRET="${esc_secret}"
 FALLBACK_PROXY="${esc_fallback_proxy}"
 TRANSPORT_MODE="${transport_mode}"
-CLOUDFLARED_PROTOCOL="quic"
+CLOUDFLARED_PROTOCOL="${cf_protocol}"
+CLOUDFLARED_EDGE_IP_VERSION="${cf_edge_ip}"
 EOF
 
     # 基础分流，不侵扰原有链路
-    local base_domains=("netflix.com" "chatgpt.com" "openai.com" "ip.sb")
+    local base_domains=("netflix.com" "nflxvideo.net" "nflximg.net" "nflxso.net" "nflxext.com" "nflxsearch.net" "fast.com")
     local domain_array=()
     for bd in "${base_domains[@]}"; do
         domain_array+=("\"$bd\"")
@@ -806,10 +858,11 @@ EOF
   "route": { 
     "rules": [
       {
-        "domain": [ ${domains} ],
+        "domain_suffix": [ ${domains} ],
         "outbound": "warp"
       }
-    ]
+    ],
+    "final": "direct"
   }
 }
 EOF
@@ -837,7 +890,7 @@ write_units() {
     local unit_token="" unit_secret="" unit_fallback="" unit_ws_port="" unit_sb_port=""
     # 显式初始化循环局部量：EOF补偿条件与空行过滤只能引用 unit_line，
     # 同时避免空文件在 set -u 下首次 read 失败时触发未绑定变量。
-    local unit_cf_token="" unit_metrics_port="" unit_line="" unit_key="" unit_value=""
+    local unit_cf_token="" unit_metrics_port="" unit_line="" unit_key="" unit_value="" unit_cf_edge_ip="4"
     local unit_transport_mode="auto" unit_transport_effective="ws" unit_transport_arg="" unit_cf_protocol="quic"
     [[ -s "${ETC_DIR}/env" ]] || err "环境文件不存在或为空，拒绝生成空参数 Systemd 单元"
     while IFS= read -r unit_line || [[ -n "$unit_line" ]]; do
@@ -855,6 +908,7 @@ write_units() {
                 METRICS_PORT) unit_metrics_port="$unit_value" ;;
                 TRANSPORT_MODE) unit_transport_mode="$unit_value" ;;
                 CLOUDFLARED_PROTOCOL) unit_cf_protocol="$unit_value" ;;
+                CLOUDFLARED_EDGE_IP_VERSION) unit_cf_edge_ip="$unit_value" ;;
             esac
         fi
     done < "${ETC_DIR}/env"
@@ -863,7 +917,8 @@ write_units() {
     [[ "$unit_sb_port" =~ ^[0-9]+$ ]] && (( unit_sb_port >= 1 && unit_sb_port <= 65535 )) || err "环境文件中的 SB_PORT 无效"
     [[ "$unit_metrics_port" =~ ^[0-9]+$ ]] && (( unit_metrics_port >= 1 && unit_metrics_port <= 65535 )) || err "环境文件中的 METRICS_PORT 无效"
     [[ -n "$unit_fallback" ]] || unit_fallback="https://www.debian.org"
-    [[ "$unit_cf_protocol" == "quic" ]] || err "CLOUDFLARED_PROTOCOL 必须为 quic；本最终版固定 VPS 尾程使用 UDP/QUIC"
+    unit_cf_protocol="$(normalize_cloudflared_protocol "${unit_cf_protocol:-quic}")" || err "CLOUDFLARED_PROTOCOL 仅支持 quic、auto、http2"
+    unit_cf_edge_ip="$(normalize_cloudflared_edge_ip_version "${unit_cf_edge_ip:-4}")" || err "CLOUDFLARED_EDGE_IP_VERSION 仅支持 4、auto、6"
     unit_transport_mode="$(normalize_transport_mode "${unit_transport_mode:-auto}")" || err "环境文件中的 TRANSPORT_MODE 无效"
     unit_transport_effective="$(resolve_server_transport_mode "$unit_transport_mode")" || err "当前核心无法启用 ${unit_transport_mode}"
     # V26 WS-LTS 仅暴露 -transport-h2-experimental 等能力探针，不支持通用
@@ -993,12 +1048,13 @@ EOF
     # 与模板中实际写入的局部快照保持同一作用域，避免 sudo 环境清理或旧全局值
     # 导致固定 Tunnel 与临时域名模式判断错位。
     if [[ -n "$unit_cf_token" ]]; then
+        say "固定 Tunnel 提示：WS-LTS Origin 请在 Cloudflare 控制台保持 service=https://localhost:${unit_ws_port} 且 http2Origin=false。"
         cat >> "/etc/systemd/system/${CF_SERVICE}" <<EOF
-ExecStart=${BIN_DIR}/cloudflared --protocol ${unit_cf_protocol} tunnel run --token "${unit_cf_token}"
+ExecStart=${BIN_DIR}/cloudflared --protocol ${unit_cf_protocol} --edge-ip-version ${unit_cf_edge_ip} tunnel run --token "${unit_cf_token}"
 EOF
     else
         cat >> "/etc/systemd/system/${CF_SERVICE}" <<EOF
-ExecStart=${BIN_DIR}/cloudflared --protocol ${unit_cf_protocol} tunnel --url http://127.0.0.1:${unit_ws_port} --metrics 127.0.0.1:${unit_metrics_port}
+ExecStart=${BIN_DIR}/cloudflared --protocol ${unit_cf_protocol} --edge-ip-version ${unit_cf_edge_ip} tunnel --url http://127.0.0.1:${unit_ws_port} --metrics 127.0.0.1:${unit_metrics_port}
 EOF
     fi
     cat >> "/etc/systemd/system/${CF_SERVICE}" <<EOF
@@ -2024,6 +2080,7 @@ else
         doctor) doctor_menu ;;
         migrate) migrate_config_schema ;;
         set-transport) set_transport_mode "${2:-auto}" ;;
+        set-cloudflared-path) set_cloudflared_path "${2:-quic}" "${3:-4}" ;;
         transport-status) transport_status ;;
         uninstall)
             require_root
