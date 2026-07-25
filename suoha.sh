@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # =========================================================
-# NMU Tunnel V14.1.3 - WS-LTS QUIC优先与WARP精确分流版 (深度安全与生存性能加固版)
+# NMU Tunnel V14.1.4 - WS-LTS运行链路对齐审计版 (深度安全与生存性能加固版)
 # - 优化：移除外部 tr 与 xargs 依赖，改用纯 Bash 参数展开实现零分叉字符净化 [3]
 # - 优化：配置环境读取逻辑支持正则捕获首等号切割，彻底防范 base64 或密钥含有等号 "=" 时的解析中断和数据损毁
 # - 优化：pkill 采用精确名称匹配机制，消除安装脚本自身在特定路径下运行时被误杀自尽的隐患
@@ -20,8 +20,11 @@
 # - 新增：Cloudflared 尾程固定 QUIC，VPS 到 Cloudflare 边缘强制 UDP 传输
 # - 修复：明确区分 Cloudflared QUIC 尾程与 xtunnel 应用层 H2/H3，防止伪 H3 配置
 # - V14.1：Auto 改为服务端多协议接纳，不再在启动时永久锁死为单一 h2-prefer/ws
-# - V14.1：源站监听统一升级为 WSS/TLS，配合 Cloudflare http2Origin=true 与 noTLSVerify=true
+# - V14.1.4：WS-LTS Origin 必须保持 WSS/TLS + http2Origin=false；QUIC仅用于 cloudflared 到 Edge
 # - V14.1：旧核心不识别 auto 时自动传 ws 兼容值，但继续检测并展示服务端 WS/H2/H3 接纳能力
+# - V14.1.4：新增运行时链路审计，检测 Cloudflare http2Origin=true 与公共 googlevideo 域名 ACL 误拦截
+# - V14.1.4：不添加网站白名单，不关闭 ACL，不改变 WARP 精确分流域名；发现核心错误时明确阻止健康检查通过
+# - V14.1.4：确认 cloudflared QUIC 仅为 VPS 到 Edge，不把 QUIC 尾程误称为 NMU H3 生产承载
 # =========================================================
 
 APP_NAME="nmu-tunnel"
@@ -41,9 +44,9 @@ METRICS_DIR="${LIB_DIR}/metrics"
 CREDENTIALS_DIR="${ETC_DIR}/credentials"
 CONFIG_SCHEMA="4"
 UNIT_SCHEMA="4"
-SCRIPT_VERSION="14.1.3"
+SCRIPT_VERSION="14.1.4"
 
-say() { echo -e "\033[0;34m[NMU-V14.1.3]\033[0m $*"; }
+say() { echo -e "\033[0;34m[NMU-V14.1.4]\033[0m $*"; }
 ok() { echo -e "\033[0;32m[OK]\033[0m $*"; }
 err() { echo -e "\033[0;31m[ERROR]\033[0m $*"; exit 1; }
 
@@ -1458,6 +1461,35 @@ capture_runtime_baseline() {
     chmod 0640 "$out" 2>/dev/null || true
 }
 
+audit_ws_lts_runtime_alignment() {
+    local failures=0 cf_log xt_log
+    cf_log="$(journalctl -u "$CF_SERVICE" -n 600 --no-pager 2>/dev/null || true)"
+    xt_log="$(journalctl -u "$XT_SERVICE" -n 1200 --no-pager 2>/dev/null || true)"
+
+    # Cloudflared QUIC is only the VPS-to-Edge carrier. WS-LTS Origin must stay H1.
+    if grep -Fq '"http2Origin":true' <<<"$cf_log"; then
+        say "链路对齐失败：Cloudflare 远程 Ingress 当前为 http2Origin=true。WS-LTS 必须在 Zero Trust 控制台改为 false。"
+        failures=$((failures + 1))
+    fi
+    if ! grep -Eq 'Registered tunnel connection.*protocol=quic' <<<"$cf_log"; then
+        say "链路提示：最近日志未确认 cloudflared 已注册 QUIC Edge 连接。"
+    fi
+
+    # A normal public media hostname must never be reported as private/reserved.
+    # This is a core-side DNS/ACL classification fault, not a WARP-domain rule.
+    if grep -Eq '\[ACL 拦截\].*googlevideo\.com:443' <<<"$xt_log"; then
+        say "核心对齐失败：检测到 googlevideo.com 被误判为私有/敏感目标。请回滚或修复 V26.0.2.21 的 SOCKS5 源站 ACL/DNS 校验；脚本不会用白名单绕过安全检查。"
+        failures=$((failures + 1))
+    fi
+
+    # Confirm that the service really uses the local SOCKS5 origin path.
+    if ! grep -Eq '\[服务端\] 使用SOCKS5前置代理: 127\.0\.0\.1:' <<<"$xt_log"; then
+        say "链路提示：最近 xtunnel 日志未确认本地 SOCKS5 前置代理路径。"
+        failures=$((failures + 1))
+    fi
+    return "$failures"
+}
+
 full_chain_health_check() {
     local ws_port sb_port metrics_port status_body active_tunnels
     ws_port="$(awk -F= '$1=="WS_PORT"{gsub(/^"|"$/,"",$2);print $2}' "$ETC_DIR/env" 2>/dev/null | tail -n1)"
@@ -1468,6 +1500,7 @@ full_chain_health_check() {
     systemctl is-active --quiet "$CF_SERVICE" || return 1
     [[ -z "$sb_port" ]] || wait_for_local_port "$sb_port" "Sing-box" >/dev/null 2>&1 || return 1
     [[ -z "$ws_port" ]] || wait_for_local_port "$ws_port" "xtunnel" >/dev/null 2>&1 || return 1
+    audit_ws_lts_runtime_alignment || return 1
 
     # 强制检查诊断端点。任何请求失败、空响应、字段缺失或零活跃通道均判失败。
     status_body="$(curl -fsS --connect-timeout 2 --max-time 4 http://127.0.0.1:56900/debug/status 2>/dev/null)" || return 1
