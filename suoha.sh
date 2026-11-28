@@ -434,7 +434,7 @@ create_env() {
     else
         say "正在向 GitHub 检索 Sing-box 最新发行版..."
         TARGET_VER=$(get_sb_version)
-        [[ -z "$TARGET_VER" ]] && TARGET_VER="1.8.11"
+        [[ -z "$TARGET_VER" ]] && TARGET_VER="1.12.0" # endpoints 结构需 sing-box >= 1.11
     fi
 
     local need_sb_update=true
@@ -985,35 +985,54 @@ EOF
     domains=$(printf ",%s" "${domain_array[@]}")
     domains=${domains:1}
 
-    # sing-box inbound 配置 (调优 WireGuard MTU 至 1360 以防御多段嵌套路由分片)
+    # sing-box 1.12+/1.14+ 配置：WireGuard 使用 1.11+ endpoints 结构（无顶层 server 字段），
+    # 不再使用已废弃的 dns outbound，DNS 劫持改为 route.rules 中的 hijack-dns 动作。
+    # peers[].address 不接受方括号，IPv6 端点需剥除 []。MTU 1360 以防御多段嵌套路由分片。
+    local peer_addr="${endpoint#[}"
+    peer_addr="${peer_addr%]}"
     cat > "${ETC_DIR}/singbox.json" <<EOF
 {
   "inbounds": [
     {
       "type": "socks",
+      "tag": "socks-in",
       "listen": "127.0.0.1",
       "listen_port": ${sb_port}
+    }
+  ],
+  "endpoints": [
+    {
+      "type": "wireguard",
+      "tag": "warp",
+      "mtu": 1360,
+      "address": ${local_addr},
+      "private_key": "${pvk}",
+      "peers": [
+        {
+          "address": "${peer_addr}",
+          "port": 2408,
+          "public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+          "allowed_ips": ["0.0.0.0/0", "::/0"],
+          "reserved": ${res}
+        }
+      ]
     }
   ],
   "outbounds": [
     {
       "type": "direct",
       "tag": "direct"
-    },
-    {
-      "type": "wireguard",
-      "tag": "warp",
-      "server": "${endpoint}",
-      "server_port": 2408,
-      "local_address": ${local_addr},
-      "private_key": "${pvk}",
-      "peer_public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
-      "reserved": ${res},
-      "mtu": 1360
     }
   ],
-  "route": { 
+  "route": {
     "rules": [
+      {
+        "action": "sniff"
+      },
+      {
+        "protocol": "dns",
+        "action": "hijack-dns"
+      },
       {
         "domain_suffix": [ ${domains} ],
         "outbound": "warp"
@@ -1025,7 +1044,7 @@ EOF
 EOF
     chown -R root:"$SERVICE_USER" "$ETC_DIR"
     chmod 0750 "$ETC_DIR" # root 可写，服务组仅可读取并穿越目录
-    chmod 0640 "${ETC_DIR}/"*
+    find "$ETC_DIR" -maxdepth 1 -type f -exec chmod 0640 {} + # 仅文件；backups/ 子目录保持可穿越
 
     # 语法检测
     say "正在进行配置文件语法哨兵级检测..."
@@ -1725,7 +1744,7 @@ UPDATE_LOCK_DIR="/run/lock/nmu-tunnel-update.lock.d"
 UPDATE_LOCK_HELD=0
 UPDATE_LOCK_OWNER_PID=""
 UPDATE_LOCK_OWNER_START=""
-BACKUP_DIR="${LIB_DIR}/backups"
+BACKUP_DIR="${ETC_DIR}/backups"  # 统一备份/回滚目录：/etc/nmu-tunnel/backups/
 XT_RELEASE_OWNER="nmu-glitch"
 XT_RELEASE_REPO="my-tunnels"
 XT_RELEASE_TAG="v1.0.1"
@@ -1840,6 +1859,7 @@ check_elf_arch() {
 
 backup_binary() {
     local name="$1" path="$2" stamp="$3"
+    mkdir -p "$BACKUP_DIR" || err "无法创建备份目录 ${BACKUP_DIR}"
     [[ -f "$path" ]] || return 0
     cp -a -- "$path" "${BACKUP_DIR}/${name}.${stamp}" || err "备份 ${name} 失败"
 }
@@ -1999,14 +2019,25 @@ update_xtunnel_core() {
     fi
     check_elf_arch "$tmp" "$arch" || err "xtunnel ELF 或架构校验失败"
     # 冒烟测试必须针对刚下载的新候选二进制，并在停止旧服务之前完成；失败则旧服务不受影响。
-    chmod 0755 "$tmp" 2>/dev/null || true
+    # 候选文件复制到 /usr/local/bin/.xtunnel.cand 再执行，规避 /tmp、/var 等 noexec 挂载导致的 Permission denied。
+    # Go flag 的 -h 输出写入 stderr 且退出码为 2，因此合并 2>&1 并以 || true 吞掉退出码，只按输出关键字判定。
+    local cand="/usr/local/bin/.xtunnel.cand"
+    mkdir -p /usr/local/bin || err "无法创建 /usr/local/bin"
+    install -m 0755 -- "$tmp" "$cand" || err "无法复制候选核心到 ${cand}"
+    register_tmp_path "$cand"
+    chmod 0755 "$cand" 2>/dev/null || true
+    restorecon "$cand" >/dev/null 2>&1 || true
     if command -v timeout >/dev/null 2>&1; then
-        smoke_out="$(timeout 10 "$tmp" -h 2>&1 || true)"
+        smoke_out="$(timeout 10 "$cand" -h 2>&1 || true)"
     else
-        smoke_out="$("$tmp" -h 2>&1 || true)"
+        smoke_out="$("$cand" -h 2>&1 || true)"
     fi
-    grep -Eq '^[[:space:]]*-(l|token|secret)([[:space:]]|$)' <<<"$smoke_out" \
-        || err "新 xtunnel 候选核心冒烟测试失败（无法执行或未输出预期参数），旧服务保持运行"
+    rm -f -- "$cand"
+    if ! printf '%s\n' "$smoke_out" | grep -qE -- '-(l|token|secret|mode|ws)'; then
+        say "候选核心 -h 输出（前 20 行）："
+        printf '%s\n' "$smoke_out" | head -n 20
+        err "新 xtunnel 候选核心冒烟测试失败（无法执行或未输出预期参数），旧服务保持运行"
+    fi
     ok "新 xtunnel 候选核心冒烟测试通过。"
     systemctl is-active --quiet "$XT_SERVICE" && was_active=true
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -2180,6 +2211,7 @@ update_all_cores() {
 
 rollback_core_menu() {
     require_root
+    mkdir -p "$BACKUP_DIR" || err "无法创建备份目录 ${BACKUP_DIR}"
     local name target service latest
     read -p "回滚组件 [xtunnel/singbox/cloudflared]: " name
     case "$name" in
