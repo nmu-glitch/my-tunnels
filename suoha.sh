@@ -27,6 +27,11 @@
 ## - V14.1.4：保留 cloudflared QUIC 尾程与 IPv4 Edge，不改变 WS-LTS、Wire、smux、Anycast 或 WARP 分流
 ## - V14.1.4：服务端最终目标域名默认使用 IPv4（-ips 4），规避 VPS Direct IPv6 已证实的 5 秒超时
 ## - V14.1.4：新增 set-server-egress-ip，可在 4、6、4,6、6,4 间单变量切换并仅重启 xtunnel
+## - V14.2.0：对齐 alpha.1.19 P0 WS-LTS 冻结基线——默认传输模式 ws，空 SECRET Fail-Closed 并自动生成
+## - V14.2.0：菜单动作隔离执行，报错只返回主菜单；Sing-box 版本探测增加重试与 Location 回退
+## - V14.2.0：update-all 逐组件独立更新并输出汇总；移除 RETURN trap；冒烟测试改测新候选二进制
+## - V14.2.0：warp_profile 改为白名单解析不再 source；追加分流改为仅重启 Sing-box 并校验
+## - V14.2.0：Doctor 诊断端口可配置 (DEBUG_PORT)，active_tunnels=0 不再误报；新增菜单 18/19
 
 APP_NAME="nmu-tunnel"
 SERVICE_USER="nmu-tunnel"
@@ -45,11 +50,64 @@ METRICS_DIR="${LIB_DIR}/metrics"
 CREDENTIALS_DIR="${ETC_DIR}/credentials"
 CONFIG_SCHEMA="4"
 UNIT_SCHEMA="4"
-SCRIPT_VERSION="14.1.4"
+SCRIPT_VERSION="14.2.0"
+NMU_UA="nmu-tunnel/${SCRIPT_VERSION}"
+# 内核诊断端点：x-tunnel 核心固定监听 127.0.0.1:56900。DEBUG_PORT 仅供脚本探测使用，
+# 可通过环境变量或 env 文件覆盖；设为 0/off 表示未启用，健康检查将跳过该项而不判失败。
+DEFAULT_DEBUG_PORT="56900"
 
-say() { echo -e "\033[0;34m[NMU-V14.1.4]\033[0m $*"; }
+say() { echo -e "\033[0;34m[NMU-V${SCRIPT_VERSION}]\033[0m $*"; }
 ok() { echo -e "\033[0;32m[OK]\033[0m $*"; }
-err() { echo -e "\033[0;31m[ERROR]\033[0m $*"; exit 1; }
+warn() { echo -e "\033[0;33m[WARN]\033[0m $*" >&2; }
+# 报错即终止“当前操作”：
+# - CLI 子命令模式：退出整个脚本 (exit 1)。
+# - 交互菜单模式：每个菜单动作都运行在 run_menu_action 隔离的子 Shell 中，
+#   此处 exit 1 只结束该子 Shell，等价于向主菜单 return 1，绝不把用户踢回 Shell。
+err() {
+    echo -e "\033[0;31m[ERROR]\033[0m $*" >&2
+    exit 1
+}
+
+# 临时文件登记表：由 EXIT trap 统一清理，替代函数内 RETURN trap（RETURN trap 不随
+# 函数返回自动撤销，会残留并在后续任意函数返回时误触发，造成跨函数污染）。
+NMU_TMP_PATHS=()
+register_tmp_path() { NMU_TMP_PATHS+=("$@"); }
+cleanup_tmp_paths() {
+    local p
+    for p in "${NMU_TMP_PATHS[@]}"; do
+        [[ -n "$p" && "$p" != "/" ]] && rm -rf --one-file-system -- "$p" 2>/dev/null
+    done
+    NMU_TMP_PATHS=()
+    return 0
+}
+
+# 生成 32 字节密码学随机密钥，输出 44 字符 Base64（含 1 个 '='，env/systemd 解析均按首个等号切割）。
+generate_secret() {
+    local s=""
+    if command -v openssl >/dev/null 2>&1; then
+        s="$(openssl rand -base64 32 2>/dev/null | tr -d '\r\n')"
+    fi
+    if [[ ${#s} -ne 44 && -r /dev/urandom ]] && command -v base64 >/dev/null 2>&1; then
+        s="$(head -c 32 /dev/urandom | base64 | tr -d '\r\n')"
+    fi
+    if [[ ${#s} -ne 44 && -r /dev/urandom ]] && command -v od >/dev/null 2>&1; then
+        s="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \r\n')"   # 回退：64 字符 Hex
+    fi
+    [[ ${#s} -ge 44 ]] || return 1
+    printf '%s' "$s"
+}
+
+# 读取 DEBUG_PORT：环境变量 > env 文件 > 默认 56900；0/off/none/disabled 表示未启用（输出空）。
+get_debug_port() {
+    local p="${DEBUG_PORT-}"
+    if [[ -z "$p" && -r "${ETC_DIR}/env" ]]; then
+        p="$(awk -F= '$1=="DEBUG_PORT"{gsub(/^"|"$/,"",$2);print $2}' "${ETC_DIR}/env" 2>/dev/null | tail -n1)"
+    fi
+    p="${p:-$DEFAULT_DEBUG_PORT}"
+    case "${p,,}" in 0|off|none|disabled|false) return 0 ;; esac
+    [[ "$p" =~ ^[0-9]+$ ]] && (( p >= 1 && p <= 65535 )) && printf '%s' "$p"
+    return 0
+}
 
 require_root() {
     [[ "$(id -u)" -ne 0 ]] && err "请使用 root 权限执行 (sudo $0)"
@@ -235,18 +293,39 @@ get_local_sb_version() {
 }
 
 get_sb_version() {
-    local raw_json v
-    raw_json=$(curl -sL --connect-timeout 4 --max-time 8 -H "User-Agent: Mozilla/5.0" https://api.github.com/repos/SagerNet/sing-box/releases/latest 2>/dev/null || true)
-    if [ -z "$raw_json" ]; then
-        echo ""
-        return
-    fi
-    v=$(echo "$raw_json" | grep '"tag_name":' | sed -E 's/.*"v?([^"]+)".*/\1/' | head -n1 || true)
-    if [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        echo "$v"
-    else
-        echo ""
-    fi
+    # 1) GitHub REST API（/releases/latest 天然排除 prerelease），带超时与重试；
+    # 2) API 限流或超时时，回退解析 github.com/.../releases/latest 的 302 Location。
+    local raw_json v loc attempt
+    for attempt in 1 2 3; do
+        raw_json="$(curl -sSL --connect-timeout 5 --max-time 12 \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -H "User-Agent: ${NMU_UA}" \
+            https://api.github.com/repos/SagerNet/sing-box/releases/latest 2>/dev/null || true)"
+        v="$(printf '%s' "$raw_json" | grep -m1 '"tag_name"' \
+            | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v?([^"]+)".*/\1/' || true)"
+        if [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf '%s\n' "$v"
+            return 0
+        fi
+        # 已明确被限流时不再消耗重试，直接走网页重定向回退。
+        grep -qi 'rate limit' <<<"$raw_json" && break
+        (( attempt < 3 )) && sleep "$attempt"
+    done
+    for attempt in 1 2 3; do
+        loc="$(curl -sS -o /dev/null -I --connect-timeout 5 --max-time 12 \
+            -H "User-Agent: ${NMU_UA}" -w '%{redirect_url}' \
+            https://github.com/SagerNet/sing-box/releases/latest 2>/dev/null || true)"
+        loc="${loc//$'\r'/}"
+        v="${loc%%[?#]*}"; v="${v%/}"; v="${v##*/tag/}"; v="${v#v}"
+        if [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf '%s\n' "$v"
+            return 0
+        fi
+        (( attempt < 3 )) && sleep "$attempt"
+    done
+    echo ""
+    return 1
 }
 
 create_env() {
@@ -314,7 +393,7 @@ create_env() {
         local dl_url="https://github.com/nmu-glitch/my-tunnels/releases/download/v1.0.1/xtunnel-linux-${ARCH}"
         say "自 GitHub Release 拉取最新 AES-256-GCM 核心..."
         curl --fail --location --retry 3 --retry-all-errors --connect-timeout 8 --max-time 180 \
-            --proto '=https' --tlsv1.2 -H "User-Agent: nmu-tunnel-installer/13.2" \
+            --proto '=https' --tlsv1.2 -H "User-Agent: ${NMU_UA}" \
             "$dl_url" -o "$xt_tmp" || err "xtunnel 下载失败，可上传到 /tmp/xtunnel 后重试"
 
         # 固定 v1.0.1 资产通过 GitHub Release API digest 校验，不请求不存在的 .sha256 旁车文件。
@@ -548,7 +627,7 @@ set_server_egress_ip_strategy() {
 }
 
 normalize_transport_mode() {
-    local mode="${1:-auto}"
+    local mode="${1:-ws}"
     case "${mode,,}" in
         ws|h1|websocket) printf '%s' "ws" ;;
         h2|http2) printf '%s' "h2" ;;
@@ -602,7 +681,7 @@ server_auto_admission_summary() {
 
 resolve_server_transport_mode() {
     local requested normalized
-    requested="${1:-auto}"
+    requested="${1:-ws}"
     normalized="$(normalize_transport_mode "$requested")" || return 1
     if [[ "$normalized" == "auto" ]]; then
         # 若核心原生声明 auto，直接交给核心；否则使用最安全的 ws 兼容值。
@@ -621,7 +700,7 @@ resolve_server_transport_mode() {
 
 resolve_transport_mode() {
     local requested normalized
-    requested="${1:-auto}"
+    requested="${1:-ws}"
     normalized="$(normalize_transport_mode "$requested")" || err "不支持的传输模式: $requested"
     if [[ "$normalized" == "auto" ]]; then
         if xtunnel_mode_supported h3-prefer; then
@@ -645,10 +724,13 @@ set_transport_mode() {
     [[ -s "${ETC_DIR}/env" ]] || err "尚未安装或缺少 ${ETC_DIR}/env"
     local requested="${1:-}" normalized tmp
     if [[ -z "$requested" && -t 0 ]]; then
-        echo "可选模式: ws | h2-prefer | h2 | h3-prefer | h3 | auto"
-        read -r -p "请输入传输模式 [auto]: " requested
+        transport_capability_report
+        read -r -p "请输入传输模式 [ws]: " requested
     fi
-    normalized="$(normalize_transport_mode "${requested:-auto}")" || err "传输模式无效"
+    normalized="$(normalize_transport_mode "${requested:-ws}")" || err "传输模式无效"
+    if [[ "$normalized" != "ws" ]]; then
+        warn "P0 WS-LTS 冻结基线的生产路径为 ws；${normalized} 仅在核心明确声明支持时生效，否则生成单元时会被能力门控拒绝。"
+    fi
     # h3 可预先写入配置，但重启前仍由 resolve_transport_mode 做核心能力门控。
     tmp="$(mktemp "${ETC_DIR}/.env.transport.XXXXXX")" || err "无法创建临时配置"
     awk -v mode="$normalized" '
@@ -674,15 +756,35 @@ set_transport_mode() {
     fi
 }
 
+# 菜单 16 使用：逐项展示当前核心对各传输模式的能力门控状态。
+transport_capability_report() {
+    local m state
+    echo "可选模式（P0 WS-LTS 冻结基线默认 ws；H2/H3 受核心能力门控）:"
+    for m in ws h2-prefer h2 h3-prefer h3 auto; do
+        if [[ "$m" == "ws" ]]; then
+            state="生产路径（P0 默认）"
+        elif [[ ! -x "${BIN_DIR}/xtunnel" ]]; then
+            state="核心未安装，无法探测"
+        elif [[ "$m" == "auto" ]]; then
+            state="服务端接纳 $(server_auto_admission_summary)，旧核心回落 ws"
+        elif xtunnel_mode_supported "$m"; then
+            state="核心已声明支持"
+        else
+            state="核心未开放（门控拒绝）"
+        fi
+        printf '  %-10s %s\n' "$m" "$state"
+    done
+}
+
 transport_status() {
-    local configured="auto" effective="unknown" cf_proto="quic" cf_edge="4" server_egress="4"
+    local configured="ws" effective="unknown" cf_proto="quic" cf_edge="4" server_egress="4"
     if [[ -r "${ETC_DIR}/env" ]]; then
         configured="$(awk -F= '$1=="TRANSPORT_MODE"{gsub(/^"|"$/,"",$2);print $2}' "${ETC_DIR}/env" | tail -n1)"
         cf_proto="$(awk -F= '$1=="CLOUDFLARED_PROTOCOL"{gsub(/^"|"$/,"",$2);print $2}' "${ETC_DIR}/env" | tail -n1)"
         cf_edge="$(awk -F= '$1=="CLOUDFLARED_EDGE_IP_VERSION"{gsub(/^"|"$/,"",$2);print $2}' "${ETC_DIR}/env" | tail -n1)"
         server_egress="$(awk -F= '$1=="SERVER_EGRESS_IP_STRATEGY"{gsub(/^"|"$/,"",$2);print $2}' "${ETC_DIR}/env" | tail -n1)"
     fi
-    configured="${configured:-auto}"; cf_proto="${cf_proto:-quic}"
+    configured="${configured:-ws}"; cf_proto="${cf_proto:-quic}"
     if [[ -x "${BIN_DIR}/xtunnel" ]]; then effective="$(resolve_server_transport_mode "$configured" 2>/dev/null || echo unsupported)"; fi
     printf '配置传输模式: %s\n服务端启动参数: %s\n服务端自动接纳: %s\ncloudflared 尾程协议: %s / edge-ip-version=%s\n服务端最终目标 IP 策略: %s\n' "$configured" "$effective" "$(server_auto_admission_summary)" "$cf_proto" "$cf_edge" "$server_egress"
 }
@@ -735,7 +837,7 @@ write_configs() {
     [[ -n "$cf_protocol" ]] || cf_protocol="$env_cf_protocol"
     [[ -n "$cf_edge_ip" ]] || cf_edge_ip="$env_cf_edge_ip"
     [[ -n "$server_egress_ip_strategy" ]] || server_egress_ip_strategy="$env_server_egress_ip_strategy"
-    transport_mode="${transport_mode:-auto}"
+    transport_mode="${transport_mode:-ws}"
     cf_protocol="$(normalize_cloudflared_protocol "${cf_protocol:-quic}")" || err "CLOUDFLARED_PROTOCOL 无效"
     cf_edge_ip="$(normalize_cloudflared_edge_ip_version "${cf_edge_ip:-4}")" || err "CLOUDFLARED_EDGE_IP_VERSION 无效"
     server_egress_ip_strategy="$(normalize_server_egress_ip_strategy "${server_egress_ip_strategy:-4}")" || err "SERVER_EGRESS_IP_STRATEGY 无效"
@@ -764,9 +866,9 @@ write_configs() {
     fi
 
     if [[ -z "$env_transport_mode" && -z "${TRANSPORT_MODE-}" && -t 0 ]]; then
-        echo "服务端传输模式: ws | h2-prefer | h2 | h3-prefer | h3 | auto"
-        read -r -p "选择传输模式 [auto]: " transport_mode
-        transport_mode="${transport_mode:-auto}"
+        echo "服务端传输模式: ws (P0 生产默认) | h2-prefer | h2 | h3-prefer | h3 | auto"
+        read -r -p "选择传输模式 [ws]: " transport_mode
+        transport_mode="${transport_mode:-ws}"
     fi
     transport_mode="$(normalize_transport_mode "$transport_mode")" || err "TRANSPORT_MODE 无效"
 
@@ -778,10 +880,15 @@ write_configs() {
 
     [[ "$token" != *$'\n'* && "$token" != *$'\r'* ]] || err "Token 不允许包含换行符"
     [[ "$secret" != *$'\n'* && "$secret" != *$'\r'* ]] || err "Secret 不允许包含换行符"
-    if [[ -n "$secret" ]]; then
-        (( ${#secret} >= 32 )) || err "最新核心要求 Secret 至少 32 字节"
-        [[ "$secret" != "$token" ]] || err "Token 与 Secret 不能相同"
+    # Fail-Closed：服务端绝不以空密钥启动。未提供时自动生成 32 字节随机密钥（44 字符 Base64）。
+    if [[ -z "$secret" ]]; then
+        secret="$(generate_secret)" || err "无法生成随机 Secret（需要 openssl 或 /dev/urandom + base64）"
+        echo
+        say "\033[0;33m未提供 SECRET，已自动生成 32 字节加密随机密钥（请妥善保存，客户端须填写相同值）：\033[0m"
+        printf '    SECRET=%s\n\n' "$secret"
     fi
+    (( ${#secret} >= 32 )) || err "最新核心要求 Secret 至少 32 字节"
+    [[ "$secret" != "$token" ]] || err "Token 与 Secret 不能相同"
     [[ "$ws_port" =~ ^[0-9]+$ ]] && (( ws_port >= 1 && ws_port <= 65535 )) || err "WS_PORT 必须是 1-65535 的有效端口"
     [[ "$fallback_proxy" =~ ^https?://[^[:space:]]+$ ]] || err "伪装目标必须是合法的 http:// 或 https:// URL"
 
@@ -789,13 +896,24 @@ write_configs() {
     sb_port=${sb_port:-$((RANDOM % 10000 + 40001))}
     m_port=${m_port:-$((RANDOM % 10000 + 30000))}
 
-    local pvk res endpoint local_addr
+    local pvk="" res="" endpoint="" local_addr=""
     if [ -f "${ETC_DIR}/warp_profile" ]; then
-        source "${ETC_DIR}/warp_profile"
-        pvk="$WARP_PVK"
-        res="$WARP_RES"
-        endpoint="$WARP_ENDPOINT"
-        local_addr="$WARP_LOCAL_ADDR"
+        # 安全解析：只接受白名单键的 key=value，按格式校验后取值，绝不 source 执行文件内容。
+        local wline wkey wval
+        while IFS= read -r wline || [[ -n "$wline" ]]; do
+            wline="${wline//$'\r'/}"
+            [[ "$wline" =~ ^(WARP_PVK|WARP_RES|WARP_ENDPOINT|WARP_LOCAL_ADDR)=(.*)$ ]] || continue
+            wkey="${BASH_REMATCH[1]}"; wval="${BASH_REMATCH[2]}"
+            if [[ "$wval" =~ ^\"(.*)\"$ || "$wval" =~ ^\'(.*)\'$ ]]; then wval="${BASH_REMATCH[1]}"; fi
+            case "$wkey" in
+                WARP_PVK) [[ "$wval" =~ ^[A-Za-z0-9+/]{43}=$ ]] && pvk="$wval" ;;
+                WARP_RES) [[ "$wval" =~ ^\[[0-9]{1,3},[[:space:]]*[0-9]{1,3},[[:space:]]*[0-9]{1,3}\]$ ]] && res="$wval" ;;
+                WARP_ENDPOINT) [[ "$wval" =~ ^([0-9.]+|\[[0-9A-Fa-f:]+\])$ ]] && endpoint="$wval" ;;
+                WARP_LOCAL_ADDR) [[ "$wval" =~ ^\[(\"[0-9A-Fa-f.:]+/[0-9]{1,3}\"(,[[:space:]]*)?)+\]$ ]] && local_addr="$wval" ;;
+            esac
+        done < "${ETC_DIR}/warp_profile"
+        [[ -n "$pvk" && -n "$res" && -n "$endpoint" && -n "$local_addr" ]] \
+            || warn "warp_profile 存在缺失或格式异常字段，相应字段已回落为预设安全值。"
     fi
 
     pvk=${pvk:-"52cuYFgCJXp0LAq7+nWJIbCXXgU9eGggOc+Hlfz5u6A="}
@@ -930,7 +1048,7 @@ write_units() {
     # 显式初始化循环局部量：EOF补偿条件与空行过滤只能引用 unit_line，
     # 同时避免空文件在 set -u 下首次 read 失败时触发未绑定变量。
     local unit_cf_token="" unit_metrics_port="" unit_line="" unit_key="" unit_value="" unit_cf_edge_ip="4"
-    local unit_transport_mode="auto" unit_transport_effective="ws" unit_transport_arg="" unit_cf_protocol="quic" unit_server_egress_ip_strategy="4"
+    local unit_transport_mode="ws" unit_transport_effective="ws" unit_transport_arg="" unit_cf_protocol="quic" unit_server_egress_ip_strategy="4"
     [[ -s "${ETC_DIR}/env" ]] || err "环境文件不存在或为空，拒绝生成空参数 Systemd 单元"
     while IFS= read -r unit_line || [[ -n "$unit_line" ]]; do
         [[ "$unit_line" =~ ^[[:space:]]*# ]] && continue
@@ -960,7 +1078,7 @@ write_units() {
     unit_cf_protocol="$(normalize_cloudflared_protocol "${unit_cf_protocol:-quic}")" || err "CLOUDFLARED_PROTOCOL 仅支持 quic、auto、http2"
     unit_cf_edge_ip="$(normalize_cloudflared_edge_ip_version "${unit_cf_edge_ip:-4}")" || err "CLOUDFLARED_EDGE_IP_VERSION 仅支持 4、auto、6"
     unit_server_egress_ip_strategy="$(normalize_server_egress_ip_strategy "${unit_server_egress_ip_strategy:-4}")" || err "SERVER_EGRESS_IP_STRATEGY 仅支持 4、6、4,6、6,4"
-    unit_transport_mode="$(normalize_transport_mode "${unit_transport_mode:-auto}")" || err "环境文件中的 TRANSPORT_MODE 无效"
+    unit_transport_mode="$(normalize_transport_mode "${unit_transport_mode:-ws}")" || err "环境文件中的 TRANSPORT_MODE 无效"
     unit_transport_effective="$(resolve_server_transport_mode "$unit_transport_mode")" || err "当前核心无法启用 ${unit_transport_mode}"
     # V26 WS-LTS 仅暴露 -transport-h2-experimental 等能力探针，不支持通用
     # -transport。只有帮助文本存在独立 -transport 参数时才写入 ExecStart。
@@ -978,10 +1096,10 @@ write_units() {
         say "应用层传输: 配置=${unit_transport_mode}，启动参数=${unit_transport_effective}；服务端可接纳=${unit_admission_modes}"
     fi
     [[ "$unit_fallback" =~ ^https?://[^[:space:]]+$ ]] || err "环境文件中的 FALLBACK_PROXY 无效"
-    if [[ -n "$unit_secret" ]]; then
-        (( ${#unit_secret} >= 32 )) || err "环境文件中的 SECRET 少于 32 字节"
-        [[ "$unit_secret" != "$unit_token" ]] || err "环境文件中的 TOKEN 与 SECRET 不能相同"
-    fi
+    # Fail-Closed：与核心策略一致，env 中 SECRET 为空时拒绝生成明文 unit（请重新执行安装以自动生成）。
+    [[ -n "$unit_secret" ]] || err "环境文件中的 SECRET 为空，拒绝以明文模式生成 xtunnel unit。请执行选项 1 重新安装（将自动生成密钥）。"
+    (( ${#unit_secret} >= 32 )) || err "环境文件中的 SECRET 少于 32 字节"
+    [[ "$unit_secret" != "$unit_token" ]] || err "环境文件中的 TOKEN 与 SECRET 不能相同"
 
     # 每个原始值只进入一次统一编码器，防止分字段重复处理造成 $$ 继续膨胀为 $$$。
     # 编码顺序固定：反斜杠、双引号、字面量 $、systemd % specifier。
@@ -1043,17 +1161,10 @@ StopWhenUnneeded=true
 [Service]
 EnvironmentFile=${ETC_DIR}/env
 EOF
-    # 分支必须依据刚从落盘 env 读取并校验过的局部快照，不能依赖可能被 sudo 清理、
-    # 未导出或仍保留旧值的调用方变量 SECRET。
-    if [[ -n "$unit_secret" ]]; then
-        cat >> "/etc/systemd/system/${XT_SERVICE}" <<EOF
+    # 唯一 ExecStart：SECRET 已在上方按 Fail-Closed 校验为非空，不再保留无密钥明文分支。
+    cat >> "/etc/systemd/system/${XT_SERVICE}" <<EOF
 ExecStart=${BIN_DIR}/xtunnel -l wss://127.0.0.1:${unit_ws_port} -token "${unit_token}" -f socks5://127.0.0.1:${unit_sb_port} -secret "${unit_secret}" -fallback-proxy "${unit_fallback}"${unit_transport_arg} -ips "${unit_server_egress_ip_strategy}" -quiet
 EOF
-    else
-        cat >> "/etc/systemd/system/${XT_SERVICE}" <<EOF
-ExecStart=${BIN_DIR}/xtunnel -l wss://127.0.0.1:${unit_ws_port} -token "${unit_token}" -f socks5://127.0.0.1:${unit_sb_port} -fallback-proxy "${unit_fallback}"${unit_transport_arg} -ips "${unit_server_egress_ip_strategy}" -quiet
-EOF
-    fi
     cat >> "/etc/systemd/system/${XT_SERVICE}" <<EOF
 User=${SERVICE_USER}
 Group=${SERVICE_USER}
@@ -1255,7 +1366,7 @@ run_install_interactive() {
     [[ "$cf_token" == "-" ]] && cf_token="" || cf_token=${cf_token:-$old_cf_token}
     read -r -p "4. 追加分流域名 [回车保留，输入 - 清空]: " extra_domains
     [[ "$extra_domains" == "-" ]] && extra_domains="" || extra_domains=${extra_domains:-$old_extra_domains}
-    read -r -s -p "5. AES-256-GCM Secret [回车保留，输入 - 清空]: " secret; printf '\n'
+    read -r -s -p "5. AES-256-GCM Secret [回车保留；现有为空时自动生成]: " secret; printf '\n'
     [[ "$secret" == "-" ]] && secret="" || secret=${secret:-$old_secret}
     read -r -p "6. 伪装目标 [${old_fallback_proxy:-https://www.debian.org}]: " fallback_proxy
     fallback_proxy=${fallback_proxy:-${old_fallback_proxy:-https://www.debian.org}}
@@ -1336,9 +1447,12 @@ append_split_domains_menu() {
         fi
     done < "${ETC_DIR}/env"
 
-    local current_extras="${cur_extra_domains}"
+    local current_extras="${cur_extra_domains}" new_domains=""
     say "当前已配置的追加分流域名: ${current_extras:-无}"
-    read -p "请输入需要新增的追加分流域名 (多个用逗号隔开): " new_domains
+    if [[ -z "$cur_secret" ]]; then
+        warn "当前环境 SECRET 为空（旧版明文安装）。本次写入将自动生成新密钥，xtunnel 下次重启后生效，客户端须同步更新。"
+    fi
+    read -r -p "请输入需要新增的追加分流域名 (多个用逗号隔开): " new_domains
     [[ -z "$new_domains" ]] && err "输入内容为空，未做任何更改。"
 
     # 合并新旧追加域名组
@@ -1358,14 +1472,20 @@ append_split_domains_menu() {
     FALLBACK_PROXY="$cur_fallback_proxy" \
     write_configs
 
-    # 仅刷新分流路由层，避免 xtunnel / cloudflared 级联重启。
-    say "正在热加载 Sing-box 分流规则，保持隧道核心与公网出口在线..."
-    # 分流规则只属于 sing-box。重载该层即可，xtunnel 与 cloudflared 保持连接不断流。
-    if systemctl reload "$SB_SERVICE" 2>/dev/null; then
-        ok "Sing-box 已完成原位 reload，隧道链路未重启。"
-    else
-        systemctl restart "$SB_SERVICE"
+    # sing-box 对 SIGHUP 不会重新加载路由规则，reload 实际不生效，必须 restart。
+    # 下游 xtunnel/cloudflared 通过 Wants= 弱依赖挂接，仅重启 sing-box 不会级联停止它们。
+    say "正在重启 Sing-box 以加载新分流规则（xtunnel 与 cloudflared 保持运行）..."
+    local old_pid new_pid sb_port_now
+    old_pid="$(systemctl show -p MainPID --value "$SB_SERVICE" 2>/dev/null || true)"
+    systemctl restart "$SB_SERVICE" || err "Sing-box 重启失败，请通过选项 3 查看日志"
+    wait_service_healthy "$SB_SERVICE" 15 || err "Sing-box 重启后未进入运行状态"
+    new_pid="$(systemctl show -p MainPID --value "$SB_SERVICE" 2>/dev/null || true)"
+    if [[ ! "$new_pid" =~ ^[0-9]+$ ]] || (( new_pid <= 1 )) || [[ "$new_pid" == "$old_pid" ]]; then
+        err "Sing-box 进程未完成重启（PID ${old_pid:-无} -> ${new_pid:-无}），新规则可能未生效"
     fi
+    sb_port_now="$(awk -F= '$1=="SB_PORT"{gsub(/^"|"$/,"",$2);print $2}' "${ETC_DIR}/env" | tail -n1)"
+    [[ -z "$sb_port_now" ]] || wait_for_local_port "$sb_port_now" "Sing-box SOCKS5"
+    ok "Sing-box 已重启 (PID ${old_pid:-无} -> ${new_pid})，xtunnel/cloudflared 未被重启。"
     
     ok "分流规则追加成功！新规则已即时生效。"
     say "当前最新合并追加域名列表: $merged_extras"
@@ -1492,15 +1612,18 @@ capture_runtime_baseline() {
         echo "timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         echo "script_version=$SCRIPT_VERSION"
         systemctl is-active "$SB_SERVICE" "$XT_SERVICE" "$CF_SERVICE" 2>/dev/null || true
-        curl -fsS --connect-timeout 2 --max-time 4 http://127.0.0.1:56900/debug/status 2>/dev/null || true
+        local dbg_port; dbg_port="$(get_debug_port)"
+        [[ -z "$dbg_port" ]] || curl -fsS --connect-timeout 2 --max-time 4 "http://127.0.0.1:${dbg_port}/debug/status" 2>/dev/null || true
         free -m 2>/dev/null || true
         df -h "$LIB_DIR" 2>/dev/null || true
     } >"$out"
     chmod 0640 "$out" 2>/dev/null || true
 }
 
+HEALTH_DETAIL=""
 full_chain_health_check() {
-    local ws_port sb_port metrics_port status_body active_tunnels
+    local ws_port sb_port metrics_port status_body active_tunnels debug_port curl_rc=0
+    HEALTH_DETAIL=""
     ws_port="$(awk -F= '$1=="WS_PORT"{gsub(/^"|"$/,"",$2);print $2}' "$ETC_DIR/env" 2>/dev/null | tail -n1)"
     sb_port="$(awk -F= '$1=="SB_PORT"{gsub(/^"|"$/,"",$2);print $2}' "$ETC_DIR/env" 2>/dev/null | tail -n1)"
     metrics_port="$(awk -F= '$1=="METRICS_PORT"{gsub(/^"|"$/,"",$2);print $2}' "$ETC_DIR/env" 2>/dev/null | tail -n1)"
@@ -1510,12 +1633,28 @@ full_chain_health_check() {
     [[ -z "$sb_port" ]] || wait_for_local_port "$sb_port" "Sing-box" >/dev/null 2>&1 || return 1
     [[ -z "$ws_port" ]] || wait_for_local_port "$ws_port" "xtunnel" >/dev/null 2>&1 || return 1
 
-    # 强制检查诊断端点。任何请求失败、空响应、字段缺失或零活跃通道均判失败。
-    status_body="$(curl -fsS --connect-timeout 2 --max-time 4 http://127.0.0.1:56900/debug/status 2>/dev/null)" || return 1
-    [[ -n "$status_body" ]] || return 1
-    active_tunnels="$(printf '%s\n' "$status_body" | awk -F: '/^[[:space:]]*active_tunnels[[:space:]]*:/{gsub(/[[:space:]]/,"",$2); print $2; exit}')"
-    [[ "$active_tunnels" =~ ^[0-9]+$ ]] || return 1
-    (( active_tunnels >= 1 )) || return 1
+    # 诊断端点为可选项：DEBUG_PORT=0/off 或端点未监听（连接被拒绝）时跳过，不阻断检查。
+    # 端点有响应时只校验状态有效：存在 active_tunnels 字段且为 >=0 的整数（兼容 JSON 与 key: value 文本）。
+    # 服务端无客户端连接时 active_tunnels=0 属正常状态，不再判失败。
+    debug_port="$(get_debug_port)"
+    if [[ -z "$debug_port" ]]; then
+        HEALTH_DETAIL="诊断端点未启用 (DEBUG_PORT=off)，已跳过"
+    else
+        status_body="$(curl -fsS --connect-timeout 2 --max-time 4 "http://127.0.0.1:${debug_port}/debug/status" 2>/dev/null)" || curl_rc=$?
+        if (( curl_rc == 7 )); then
+            HEALTH_DETAIL="诊断端点 127.0.0.1:${debug_port} 未监听，已跳过"
+        elif (( curl_rc != 0 )) || [[ -z "$status_body" ]]; then
+            HEALTH_DETAIL="诊断端点 127.0.0.1:${debug_port} 响应异常 (curl=${curl_rc})"
+            return 1
+        else
+            active_tunnels="$(printf '%s\n' "$status_body" | grep -oE '"?active_tunnels"?[[:space:]]*:[[:space:]]*-?[0-9]+' | head -n1 | grep -oE '\-?[0-9]+$')"
+            if [[ ! "$active_tunnels" =~ ^[0-9]+$ ]]; then
+                HEALTH_DETAIL="诊断端点返回内容缺少有效 active_tunnels 字段"
+                return 1
+            fi
+            HEALTH_DETAIL="诊断端点正常 (active_tunnels=${active_tunnels})"
+        fi
+    fi
 
     [[ -z "$metrics_port" ]] || curl -fsS --connect-timeout 2 --max-time 4 "http://127.0.0.1:${metrics_port}/metrics" >/dev/null 2>&1 || return 1
     return 0
@@ -1545,7 +1684,11 @@ doctor_menu() {
     free_kb="$(df -Pk "$LIB_DIR" 2>/dev/null | awk 'NR==2{print $4}')"
     [[ "$free_kb" =~ ^[0-9]+$ && "$free_kb" -gt 262144 ]] && pass "可用磁盘空间充足" || warn_doctor "可用磁盘空间低于 256 MiB"
     [[ -f "$TXN_FILE" ]] && warn_doctor "存在未完成更新事务" || pass "无残留更新事务"
-    full_chain_health_check && pass "三层链路健康检查通过" || warn_doctor "三层链路健康检查未完全通过"
+    if full_chain_health_check; then
+        pass "三层链路健康检查通过${HEALTH_DETAIL:+（${HEALTH_DETAIL}）}"
+    else
+        warn_doctor "三层链路健康检查未完全通过${HEALTH_DETAIL:+（${HEALTH_DETAIL}）}"
+    fi
     echo "诊断完成：FAIL=$failures WARN=$warnings"
     (( failures == 0 ))
 }
@@ -1748,7 +1891,7 @@ get_cloudflared_latest_version() {
     local raw_json v
     raw_json=$(curl -sL --connect-timeout 5 --max-time 15 \
         -H "Accept: application/vnd.github+json" \
-        -H "User-Agent: nmu-tunnel-installer/13.3" \
+        -H "User-Agent: ${NMU_UA}" \
         https://api.github.com/repos/cloudflare/cloudflared/releases/latest 2>/dev/null || true)
     v=$(printf '%s' "$raw_json" | grep -m1 '"tag_name":' \
         | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v?([^"]+)".*/\1/' || true)
@@ -1776,7 +1919,7 @@ github_release_asset_digest() {
         --proto '=https' --tlsv1.2 --connect-timeout 8 --max-time 30 \
         -H 'Accept: application/vnd.github+json' \
         -H 'X-GitHub-Api-Version: 2022-11-28' \
-        -H 'User-Agent: nmu-tunnel-updater/13.4.3' \
+        -H "User-Agent: ${NMU_UA}" \
         "https://api.github.com/repos/${XT_RELEASE_OWNER}/${XT_RELEASE_REPO}/releases/tags/${XT_RELEASE_TAG}" 2>/dev/null)" || return 1
     # 只取与目标资产同一对象中的 digest。GitHub 当前格式为 sha256:<64 hex>。
     digest="$(printf '%s' "$raw" | tr '\n' ' ' | sed 's/}[[:space:]]*,[[:space:]]*{/}\n{/g' \
@@ -1823,12 +1966,15 @@ verify_pinned_xtunnel_asset() {
 
 update_xtunnel_core() {
     require_root
-    with_update_lock
-    local arch tmp sum_tmp url expected actual stamp was_active=false
+    # 已由上层（update_all_cores）持锁时不重复加锁，也不在本函数内提前释放上层的锁。
+    local own_lock=0
+    if [[ "$UPDATE_LOCK_HELD" -ne 1 ]]; then with_update_lock update-xtunnel; own_lock=1; fi
+    local arch tmp sum_tmp url expected actual stamp was_active=false smoke_out
     arch="$(get_arch)"
     tmp="$(mktemp "${BIN_DIR}/.xtunnel.update.XXXXXX")" || err "无法创建 xtunnel 更新临时文件"
     sum_tmp="$(mktemp "${BIN_DIR}/.xtunnel.update.sha256.XXXXXX")" || err "无法创建校验临时文件"
-    trap 'rm -f -- "$tmp" "$sum_tmp"' RETURN
+    # 临时文件交由 EXIT 统一清理，不再使用会跨函数残留的 RETURN trap。
+    register_tmp_path "$tmp" "$sum_tmp"
 
     if [[ -f "/tmp/xtunnel" ]]; then
         install -m 0755 -- /tmp/xtunnel "$tmp" || err "导入 /tmp/xtunnel 失败"
@@ -1838,7 +1984,7 @@ update_xtunnel_core() {
         url="${XT_RELEASE_BASE}/xtunnel-linux-${arch}"
         say "下载 xtunnel 核心，不重建其他环境..."
         curl --fail --location --retry 3 --retry-all-errors --connect-timeout 8 --max-time 180 \
-            --proto '=https' --tlsv1.2 -H "User-Agent: nmu-tunnel-updater/13.3" \
+            --proto '=https' --tlsv1.2 -H "User-Agent: ${NMU_UA}" \
             "$url" -o "$tmp" || err "xtunnel 下载失败"
         verify_pinned_xtunnel_asset "$tmp" "xtunnel-linux-${arch}"
     fi
@@ -1852,7 +1998,16 @@ update_xtunnel_core() {
         write_trusted_asset_digest "xtunnel-linux-${arch}" "${actual,,}" || err "无法缓存本地受信摘要"
     fi
     check_elf_arch "$tmp" "$arch" || err "xtunnel ELF 或架构校验失败"
-    "${BIN_DIR}/xtunnel" --help >/dev/null 2>&1 || true
+    # 冒烟测试必须针对刚下载的新候选二进制，并在停止旧服务之前完成；失败则旧服务不受影响。
+    chmod 0755 "$tmp" 2>/dev/null || true
+    if command -v timeout >/dev/null 2>&1; then
+        smoke_out="$(timeout 10 "$tmp" -h 2>&1 || true)"
+    else
+        smoke_out="$("$tmp" -h 2>&1 || true)"
+    fi
+    grep -Eq '^[[:space:]]*-(l|token|secret)([[:space:]]|$)' <<<"$smoke_out" \
+        || err "新 xtunnel 候选核心冒烟测试失败（无法执行或未输出预期参数），旧服务保持运行"
+    ok "新 xtunnel 候选核心冒烟测试通过。"
     systemctl is-active --quiet "$XT_SERVICE" && was_active=true
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
     backup_binary xtunnel "${BIN_DIR}/xtunnel" "$stamp"
@@ -1877,21 +2032,28 @@ update_xtunnel_core() {
     capture_runtime_baseline after-xtunnel
     transaction_commit
     prune_binary_backups xtunnel
+    cleanup_tmp_paths
+    (( own_lock )) && release_update_lock
     ok "xtunnel 已原位更新，WARP、Sing-box、Cloudflared、env 和 Systemd 均未重建。"
 }
 
 update_singbox_core() {
     require_root
-    with_update_lock
+    local own_lock=0
+    if [[ "$UPDATE_LOCK_HELD" -ne 1 ]]; then with_update_lock update-singbox; own_lock=1; fi
     local arch local_ver target_ver tmp_dir archive candidate stamp was_active=false
     arch="$(get_arch)"
     local_ver="$(get_local_sb_version || true)"
     target_ver="$(get_sb_version || true)"
-    [[ -n "$target_ver" ]] || err "无法获取 Sing-box 最新稳定版"
-    if [[ "$local_ver" == "$target_ver" ]]; then ok "Sing-box 已是最新稳定版 v${target_ver}"; return 0; fi
+    [[ -n "$target_ver" ]] || err "无法获取 Sing-box 最新稳定版（GitHub API 与 releases/latest 重定向均失败）"
+    if [[ "$local_ver" == "$target_ver" ]]; then
+        ok "Sing-box 已是最新稳定版 v${target_ver}"
+        (( own_lock )) && release_update_lock
+        return "${NMU_SKIP_RC:-0}"
+    fi
     tmp_dir="$(mktemp -d /tmp/nmu-sb-update.XXXXXX)" || err "无法创建 Sing-box 临时目录"
     archive="${tmp_dir}/sing-box.tar.gz"
-    trap 'rm -rf -- "$tmp_dir"' RETURN
+    register_tmp_path "$tmp_dir"
     say "Sing-box: ${local_ver:-未安装} -> ${target_ver}"
     curl --fail --location --retry 3 --connect-timeout 8 --max-time 180 --proto '=https' --tlsv1.2 \
         "https://github.com/SagerNet/sing-box/releases/download/v${target_ver}/sing-box-${target_ver}-linux-${arch}.tar.gz" \
@@ -1929,20 +2091,27 @@ update_singbox_core() {
     capture_runtime_baseline after-singbox
     transaction_commit
     prune_binary_backups singbox
+    cleanup_tmp_paths
+    (( own_lock )) && release_update_lock
     ok "Sing-box 已更新至 v${target_ver}，现有 WARP 与分流配置保持不变。"
 }
 
 update_cloudflared_core() {
     require_root
-    with_update_lock
+    local own_lock=0
+    if [[ "$UPDATE_LOCK_HELD" -ne 1 ]]; then with_update_lock update-cloudflared; own_lock=1; fi
     local arch local_ver target_ver tmp stamp was_active=false
     arch="$(get_arch)"
     local_ver="$(get_cloudflared_local_version || true)"
     target_ver="$(get_cloudflared_latest_version || true)"
     [[ -n "$target_ver" ]] || err "无法获取 Cloudflared 最新版"
-    if [[ "$local_ver" == "$target_ver" ]]; then ok "Cloudflared 已是最新版 ${target_ver}"; return 0; fi
+    if [[ "$local_ver" == "$target_ver" ]]; then
+        ok "Cloudflared 已是最新版 ${target_ver}"
+        (( own_lock )) && release_update_lock
+        return "${NMU_SKIP_RC:-0}"
+    fi
     tmp="$(mktemp "${BIN_DIR}/.cloudflared.update.XXXXXX")" || err "无法创建 Cloudflared 临时文件"
-    trap 'rm -f -- "$tmp"' RETURN
+    register_tmp_path "$tmp"
     say "Cloudflared: ${local_ver:-未安装} -> ${target_ver}"
     curl --fail --location --retry 3 --connect-timeout 8 --max-time 180 --proto '=https' --tlsv1.2 \
         "https://github.com/cloudflare/cloudflared/releases/download/${target_ver}/cloudflared-linux-${arch}" \
@@ -1971,13 +2140,41 @@ update_cloudflared_core() {
     capture_runtime_baseline after-cloudflared
     transaction_commit
     prune_binary_backups cloudflared
+    cleanup_tmp_paths
+    (( own_lock )) && release_update_lock
     ok "Cloudflared 已更新至 ${target_ver}，Tunnel Token 与现有配置保持不变。"
 }
 
 update_all_cores() {
-    update_xtunnel_core
-    update_singbox_core
-    update_cloudflared_core
+    require_root
+    # 父进程统一持锁；每个组件在独立子 Shell 中更新，单个组件 err 只终止该子 Shell，
+    # 不阻断其余组件。子 Shell 见到 UPDATE_LOCK_HELD=1 不会重复加锁，也不会释放父锁。
+    local own_lock=0
+    if [[ "$UPDATE_LOCK_HELD" -ne 1 ]]; then with_update_lock update-all; own_lock=1; fi
+    local -a names=(xtunnel sing-box cloudflared) funcs=(update_xtunnel_core update_singbox_core update_cloudflared_core) results=()
+    local i rc failed=0
+    for i in "${!names[@]}"; do
+        echo
+        say "---------- [$((i + 1))/${#names[@]}] 更新 ${names[$i]} ----------"
+        rc=0
+        ( trap 'cleanup_tmp_paths' EXIT; NMU_SKIP_RC=3 "${funcs[$i]}" ) || rc=$?
+        case "$rc" in
+            0) results+=("成功") ;;
+            3) results+=("跳过（已是最新）") ;;
+            *) results+=("失败 (rc=${rc})"); failed=$((failed + 1)) ;;
+        esac
+    done
+    (( own_lock )) && release_update_lock
+    echo
+    say "================ 核心更新汇总 ================"
+    for i in "${!names[@]}"; do
+        printf '  %-12s : %s\n' "${names[$i]}" "${results[$i]}"
+    done
+    say "=============================================="
+    if (( failed > 0 )); then
+        warn "${failed} 个组件更新失败，其余组件结果已保留；失败组件已自动回滚或未被替换。"
+        return 1
+    fi
     ok "三个核心更新流程执行完毕。"
 }
 
@@ -2002,78 +2199,106 @@ rollback_core_menu() {
 }
 
 # --- 9. 经典交互式 TTY 菜单 ---
+# 菜单动作隔离器：每个动作运行在独立子 Shell 中。动作内部 err() 的 exit 1 只结束该子 Shell，
+# 效果等同 return 1 回到主菜单；子 Shell 自行释放其持有的更新锁并清理临时文件。
+# 动作执行期间父 Shell 暂时把 Ctrl+C 处理为“返回菜单”（例如退出实时日志），而不是退出脚本。
+run_menu_action() {
+    local rc=0
+    trap ':' INT
+    (
+        trap 'cleanup_tmp_paths; release_update_lock' EXIT
+        trap 'exit 130' INT
+        "$@"
+    ) || rc=$?
+    trap 'release_update_lock; cleanup_tmp_paths; exit 130' INT
+    if (( rc == 130 )); then
+        echo
+        say "操作已中断，返回主菜单。"
+    elif (( rc != 0 )); then
+        echo
+        echo -e "\033[0;31m[ERROR]\033[0m 当前操作未成功完成 (rc=${rc})，已返回主菜单，现有服务未被本菜单退出影响。"
+    fi
+    echo
+    read -n 1 -s -r -p "按任意键返回主菜单..." || true
+    echo
+    return 0
+}
+
+menu_set_server_egress_ip() {
+    local cur="4" v=""
+    [[ -r "${ETC_DIR}/env" ]] && cur="$(awk -F= '$1=="SERVER_EGRESS_IP_STRATEGY"{gsub(/^"|"$/,"",$2);print $2}' "${ETC_DIR}/env" | tail -n1)"
+    echo "服务端出口 IP 策略（xtunnel -ips）：4=仅 IPv4（默认，规避 IPv6 超时） 6=仅 IPv6 4,6=IPv4 优先 6,4=IPv6 优先"
+    read -r -p "请输入策略 [当前 ${cur:-4}]: " v
+    set_server_egress_ip_strategy "${v:-${cur:-4}}"
+}
+
+menu_set_cloudflared_path() {
+    local cur_p="quic" cur_e="4" p="" e=""
+    if [[ -r "${ETC_DIR}/env" ]]; then
+        cur_p="$(awk -F= '$1=="CLOUDFLARED_PROTOCOL"{gsub(/^"|"$/,"",$2);print $2}' "${ETC_DIR}/env" | tail -n1)"
+        cur_e="$(awk -F= '$1=="CLOUDFLARED_EDGE_IP_VERSION"{gsub(/^"|"$/,"",$2);print $2}' "${ETC_DIR}/env" | tail -n1)"
+    fi
+    echo "Cloudflared 尾程协议：quic（默认，UDP） | http2（TCP，UDP 受限时使用） | auto"
+    read -r -p "请输入协议 [当前 ${cur_p:-quic}]: " p
+    echo "Edge IP 版本：4（默认） | 6 | auto"
+    read -r -p "请输入 Edge IP 版本 [当前 ${cur_e:-4}]: " e
+    set_cloudflared_path "${p:-${cur_p:-quic}}" "${e:-${cur_e:-4}}"
+}
+
 menu() {
     create_shortcut # 每次进入菜单时自动尝试注册/刷新 'nmu' 快捷指令
     
     while true; do
         clear
         say "=================================================="
-        say "         NMU-Tunnel 极盾 E2E 导航版 (V14.0.0)        "
+        say "      NMU-Tunnel 极盾 E2E 导航版 (V${SCRIPT_VERSION} · P0 WS-LTS)      "
         say "  [提示] 终端任意路径输入 'nmu' 即可直接唤醒此菜单   "
         say "=================================================="
         echo "  1. 首次安装 / 完整重建环境"
         echo "  2. 停止服务"
-        echo "  3. 实时查看日志 (退出日志请按 Ctrl+C)"
+        echo "  3. 实时查看日志 (按 Ctrl+C 返回菜单)"
         echo "  4. 完全物理卸载"
-        echo "  5. 追加分流域名 (不破坏现有环境/即时生效)"
+        echo "  5. 追加分流域名 (仅重启 Sing-box，隧道不断开)"
         echo "  6. 检测 xtunnel / Sing-box / Cloudflared 版本"
         echo "  7. 仅原位更新 xtunnel 核心"
         echo "  8. 仅更新 Sing-box 最新稳定版"
         echo "  9. 仅更新 Cloudflared 最新版"
-        echo " 10. 依次更新三个核心 (不重建环境)"
+        echo " 10. 依次更新三个核心 (独立执行 + 汇总报告)"
         echo " 11. 回滚指定核心"
         echo " 12. 启动现有服务（不重建）"
         echo " 13. 重启现有服务（不重建）"
         echo " 14. 系统与链路 Doctor 自检"
         echo " 15. 登记/迁移配置 Schema"
-        echo " 16. 设置 WS/H2/H3/Auto 传输模式"
+        echo " 16. 设置传输模式 (默认 ws；H2/H3 受核心能力门控)"
         echo " 17. 查看传输与 QUIC 尾程状态"
+        echo " 18. 设置服务端出口 IP 策略 (4/6/4,6/6,4)"
+        echo " 19. 设置 Cloudflared 尾程协议与 Edge IP"
         echo "  0. 退出"
         say "=================================================="
-        local choice
-        read -p "选择操作 [0-17]: " choice
-        case "${choice:-1}" in
-            1) 
-                run_install_interactive 
-                echo
-                read -n 1 -s -r -p "按任意键返回主菜单..."
-                ;;
-            2) 
-                stop_services_menu 
-                echo
-                read -n 1 -s -r -p "按任意键返回主菜单..."
-                ;;
-            3) 
-                view_logs_menu 
-                echo
-                read -n 1 -s -r -p "按任意键返回主菜单..."
-                ;;
-            4) 
-                uninstall_menu 
-                echo
-                read -n 1 -s -r -p "按任意键返回主菜单..."
-                ;;
-            5) 
-                append_split_domains_menu 
-                echo
-                read -n 1 -s -r -p "按任意键返回主菜单..."
-                ;;
-            6) check_core_updates_menu; echo; read -n 1 -s -r -p "按任意键返回主菜单..." ;;
-            7) update_xtunnel_core; echo; read -n 1 -s -r -p "按任意键返回主菜单..." ;;
-            8) update_singbox_core; echo; read -n 1 -s -r -p "按任意键返回主菜单..." ;;
-            9) update_cloudflared_core; echo; read -n 1 -s -r -p "按任意键返回主菜单..." ;;
-            10) update_all_cores; echo; read -n 1 -s -r -p "按任意键返回主菜单..." ;;
-            11) rollback_core_menu; echo; read -n 1 -s -r -p "按任意键返回主菜单..." ;;
-            12) start_existing_services; echo; read -n 1 -s -r -p "按任意键返回主菜单..." ;;
-            13) restart_existing_services; echo; read -n 1 -s -r -p "按任意键返回主菜单..." ;;
-            14) doctor_menu || true; echo; read -n 1 -s -r -p "按任意键返回主菜单..." ;;
-            15) migrate_config_schema; echo; read -n 1 -s -r -p "按任意键返回主菜单..." ;;
-            16) set_transport_mode; echo; read -n 1 -s -r -p "按任意键返回主菜单..." ;;
-            17) transport_status; echo; read -n 1 -s -r -p "按任意键返回主菜单..." ;;
-            0) 
-                exit 0 
-                ;;
-            *) 
+        local choice=""
+        read -r -p "选择操作 [0-19]: " choice || exit 0
+        case "${choice}" in
+            1) run_menu_action run_install_interactive ;;
+            2) run_menu_action stop_services_menu ;;
+            3) run_menu_action view_logs_menu ;;
+            4) run_menu_action uninstall_menu ;;
+            5) run_menu_action append_split_domains_menu ;;
+            6) run_menu_action check_core_updates_menu ;;
+            7) run_menu_action update_xtunnel_core ;;
+            8) run_menu_action update_singbox_core ;;
+            9) run_menu_action update_cloudflared_core ;;
+            10) run_menu_action update_all_cores ;;
+            11) run_menu_action rollback_core_menu ;;
+            12) run_menu_action start_existing_services ;;
+            13) run_menu_action restart_existing_services ;;
+            14) run_menu_action doctor_menu ;;
+            15) run_menu_action migrate_config_schema ;;
+            16) run_menu_action set_transport_mode ;;
+            17) run_menu_action transport_status ;;
+            18) run_menu_action menu_set_server_egress_ip ;;
+            19) run_menu_action menu_set_cloudflared_path ;;
+            0) exit 0 ;;
+            *)
                 say "无效的选择，请重新输入。"
                 sleep 1
                 ;;
@@ -2084,9 +2309,9 @@ menu() {
 # --- 运行入口 (自动识别无参数会话和有参数自动化流水线) ---
 # 更新锁使用 PID + /proc starttime 租约，不会被 curl、systemctl、tar 等子进程继承。
 # 正常退出、错误退出、Ctrl+C、SSH 断开或 systemd 终止时均尝试释放本进程租约。
-trap 'release_update_lock' EXIT
-trap 'release_update_lock; exit 130' INT
-trap 'release_update_lock; exit 143' TERM HUP
+trap 'cleanup_tmp_paths; release_update_lock' EXIT
+trap 'cleanup_tmp_paths; release_update_lock; exit 130' INT
+trap 'cleanup_tmp_paths; release_update_lock; exit 143' TERM HUP
 
 recover_interrupted_transaction || true
 cleanup_maintenance_files || true
@@ -2120,7 +2345,7 @@ else
         restart) restart_existing_services ;;
         doctor) doctor_menu ;;
         migrate) migrate_config_schema ;;
-        set-transport) set_transport_mode "${2:-auto}" ;;
+        set-transport) set_transport_mode "${2:-ws}" ;;
         set-cloudflared-path) set_cloudflared_path "${2:-quic}" "${3:-4}" ;;
         set-server-egress-ip) set_server_egress_ip_strategy "${2:-4}" ;;
         transport-status) transport_status ;;
@@ -2142,7 +2367,8 @@ else
             ok "环境已彻底物理清理。"
             ;;
         *)
-            echo "用法: $0 {install|start|restart|stop|logs|doctor|migrate|set-transport|transport-status|check-updates|update-xtunnel|update-singbox|update-cloudflared|update-all|rollback-core|uninstall}"
+            echo "用法: $0 {install|start|restart|stop|logs|doctor|migrate|set-transport|set-cloudflared-path|set-server-egress-ip|transport-status|check-updates|update-xtunnel|update-singbox|update-cloudflared|update-all|rollback-core|uninstall}"
+            exit 1
             ;;
     esac
 fi
